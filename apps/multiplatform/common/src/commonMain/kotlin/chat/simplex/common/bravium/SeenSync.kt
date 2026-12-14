@@ -1,0 +1,142 @@
+package chat.simplex.common.bravium
+
+import chat.simplex.common.model.*
+import chat.simplex.common.platform.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
+import java.io.File
+
+/**
+ * Bravium: a message disappears from BOTH phones 30 seconds after the receiver reads it.
+ *
+ * SimpleX has delivery receipts but no read receipts, so when the receiver reads messages, its app sends one
+ * hidden "seen" signal that quotes the newest message read. The sender's app never shows the signal: it deletes it
+ * and schedules its own copies up to the quoted message for deletion 30 seconds later.
+ * The receiver schedules its copies when they are read. Both apps must be Bravium.
+ * SimpleX's own disappearing-message timer stays on (1 day) as a safety net if a phone is off.
+ */
+object SeenSync {
+  private const val DELAY_MS = 30_000L
+  private const val MARKER = "⁣⁤⁣"
+
+  @Serializable
+  private data class Pending(val rhId: Long? = null, val contactId: Long, val itemId: Long, val deleteAt: Long)
+
+  @Serializable
+  private data class State(
+    val pending: List<Pending> = emptyList(),
+    // "rhId:contactId" -> ids of own messages not yet reported as read
+    val sent: Map<String, List<Long>> = emptyMap(),
+  )
+
+  private val mutex = Mutex()
+  private var state: State? = null
+  private var started = false
+  private val file get() = File(dataDir, "feed_state.json")
+
+  fun isSignal(item: ChatItem): Boolean = (item.content.msgContent as? MsgContent.MCText)?.text?.startsWith(MARKER) == true
+
+  private fun key(rhId: Long?, contactId: Long) = "${rhId ?: 0}:$contactId"
+
+  private fun load(): State = state ?: runCatching { json.decodeFromString<State>(file.readText()) }.getOrDefault(State()).also { state = it }
+
+  private fun save(s: State) {
+    state = s
+    runCatching { file.writeText(json.encodeToString(State.serializer(), s)) }
+  }
+
+  fun start() {
+    if (started) return
+    started = true
+    CoroutineScope(Dispatchers.Default).launch {
+      while (true) {
+        delay(2_000)
+        runCatching { processDue() }.onFailure { Log.e(TAG, "SeenSync: ${it.message}") }
+      }
+    }
+  }
+
+  /** Remember own messages sent in direct chats, so a later "seen" signal can find them. */
+  suspend fun recordSent(rhId: Long?, items: List<AChatItem>) {
+    val own = items.filter { it.chatInfo is ChatInfo.Direct && it.chatItem.chatDir is CIDirection.DirectSnd && !isSignal(it.chatItem) }
+    if (own.isEmpty()) return
+    mutex.withLock {
+      val s = load()
+      val sent = s.sent.toMutableMap()
+      own.forEach {
+        val k = key(rhId, (it.chatInfo as ChatInfo.Direct).contact.contactId)
+        sent[k] = (sent[k] ?: emptyList()) + it.chatItem.id
+      }
+      save(s.copy(sent = sent))
+    }
+  }
+
+  /** The user read messages in a chat: delete them here in 30 seconds and tell the sender. */
+  suspend fun onItemsRead(rhId: Long?, cInfo: ChatInfo, itemIds: List<Long>?) {
+    if (cInfo !is ChatInfo.Direct) return
+    val contactId = cInfo.contact.contactId
+    val loaded = ChatModel.chatsContext.chatItems.value
+    val received = loaded.filter { it.chatDir is CIDirection.DirectRcv && !isSignal(it) && (itemIds == null || it.id in itemIds) }.map { it.id }
+    val ids = if (itemIds != null) (received + itemIds).distinct() else received
+    if (ids.isEmpty()) return
+    val at = System.currentTimeMillis() + DELAY_MS
+    mutex.withLock {
+      val s = load()
+      save(s.copy(pending = s.pending + ids.map { Pending(rhId, contactId, it, at) }))
+    }
+    val sent = ChatModel.controller.apiSendMessages(
+      rhId, ChatType.Direct, contactId, scope = null,
+      composedMessages = listOf(ComposedMessage(null, ids.max(), MsgContent.MCText(MARKER), emptyMap()))
+    )
+    // The signal itself is never kept
+    sent?.map { it.chatItem.id }?.takeIf { it.isNotEmpty() }?.let { deleteNow(rhId, contactId, it) }
+  }
+
+  /** A "seen" signal arrived: hide it, and delete our copies up to the quoted message in 30 seconds. */
+  suspend fun onSignal(rhId: Long?, cInfo: ChatInfo, item: ChatItem) {
+    if (cInfo !is ChatInfo.Direct) return
+    val contactId = cInfo.contact.contactId
+    deleteNow(rhId, contactId, listOf(item.id))
+    val upTo = item.quotedItem?.itemId ?: return
+    val at = System.currentTimeMillis() + DELAY_MS
+    mutex.withLock {
+      val s = load()
+      val k = key(rhId, contactId)
+      val mine = s.sent[k] ?: emptyList()
+      val (read, unread) = mine.partition { it <= upTo }
+      if (read.isEmpty()) return
+      save(s.copy(
+        pending = s.pending + read.map { Pending(rhId, contactId, it, at) },
+        sent = s.sent + (k to unread),
+      ))
+    }
+  }
+
+  private suspend fun processDue() {
+    if (ChatModel.chatRunning.value != true) return
+    val now = System.currentTimeMillis()
+    val due = mutex.withLock {
+      val s = load()
+      val (due, later) = s.pending.partition { it.deleteAt <= now }
+      if (due.isNotEmpty()) save(s.copy(pending = later))
+      due
+    }
+    due.groupBy { it.rhId to it.contactId }.forEach { (k, items) ->
+      deleteNow(k.first, k.second, items.map { it.itemId })
+    }
+  }
+
+  private suspend fun deleteNow(rhId: Long?, contactId: Long, itemIds: List<Long>) {
+    val r = ChatModel.controller.sendCmd(rhId, CC.ApiDeleteChatItem(ChatType.Direct, contactId, null, itemIds, CIDeleteMode.cidmInternal), log = false)
+    if (r is API.Result && r.res is CR.ChatItemsDeleted) {
+      withContext(Dispatchers.Main) {
+        r.res.chatItemDeletions.forEach { (deleted, to) ->
+          if (to == null) ChatModel.chatsContext.removeChatItem(rhId, deleted.chatInfo, deleted.chatItem)
+          else ChatModel.chatsContext.upsertChatItem(rhId, to.chatInfo, to.chatItem)
+        }
+      }
+    }
+  }
+}
