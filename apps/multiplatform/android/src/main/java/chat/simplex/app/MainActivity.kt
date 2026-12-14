@@ -89,8 +89,9 @@ class MainActivity: FragmentActivity() {
     super.onStop()
     VideoPlayerHolder.stopAll()
     AppLock.appWasHidden()
-    // Bravium: leaving the app always returns to the news feed, except while a call is open
-    if (chatModel.activeCall.value == null) BraviumGate.lock()
+    // Bravium: leaving the app always returns to the news feed. No exceptions: a call keeps running in
+    // CallActivity, and a stale "active call" state must never keep the private side open.
+    BraviumGate.lock()
   }
 
   override fun onBackPressed() {
