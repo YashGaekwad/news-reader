@@ -34,6 +34,7 @@ object SeenSync {
   private val mutex = Mutex()
   private var state: State? = null
   private var started = false
+  private val wake = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
   private val file get() = File(dataDir, "feed_state.json")
 
   fun isSignal(item: ChatItem): Boolean = (item.content.msgContent as? MsgContent.MCText)?.text?.startsWith(MARKER) == true
@@ -50,10 +51,21 @@ object SeenSync {
   fun start() {
     if (started) return
     started = true
+    // Sleeps until the next deletion is due (or new work arrives), so it costs nothing while idle
     CoroutineScope(Dispatchers.Default).launch {
+      // Touch nothing (files, chat model) until the app and chat engine are fully started:
+      // reading dataDir during Application.onCreate breaks file access for the whole process
+      delay(3_000)
+      while (ChatModel.chatRunning.value != true) delay(2_000)
       while (true) {
-        delay(2_000)
-        runCatching { processDue() }.onFailure { Log.e(TAG, "SeenSync: ${it.message}") }
+        val next = mutex.withLock { load().pending.minOfOrNull { it.deleteAt } }
+        if (next == null) wake.receive()
+        else {
+          val wait = next - System.currentTimeMillis()
+          if (wait > 0) withTimeoutOrNull(wait) { wake.receive() }
+        }
+        val ran = runCatching { processDue() }.onFailure { Log.e(TAG, "SeenSync: ${it.message}") }.getOrDefault(false)
+        if (!ran) delay(10_000) // chat engine not running yet
       }
     }
   }
@@ -86,6 +98,7 @@ object SeenSync {
       val s = load()
       save(s.copy(pending = s.pending + ids.map { Pending(rhId, contactId, it, at) }))
     }
+    wake.trySend(Unit)
     val sent = ChatModel.controller.apiSendMessages(
       rhId, ChatType.Direct, contactId, scope = null,
       composedMessages = listOf(ComposedMessage(null, ids.max(), MsgContent.MCText(MARKER), emptyMap()))
@@ -112,10 +125,11 @@ object SeenSync {
         sent = s.sent + (k to unread),
       ))
     }
+    wake.trySend(Unit)
   }
 
-  private suspend fun processDue() {
-    if (ChatModel.chatRunning.value != true) return
+  private suspend fun processDue(): Boolean {
+    if (ChatModel.chatRunning.value != true) return false
     val now = System.currentTimeMillis()
     val due = mutex.withLock {
       val s = load()
@@ -126,6 +140,7 @@ object SeenSync {
     due.groupBy { it.rhId to it.contactId }.forEach { (k, items) ->
       deleteNow(k.first, k.second, items.map { it.itemId })
     }
+    return true
   }
 
   private suspend fun deleteNow(rhId: Long?, contactId: Long, itemIds: List<Long>) {
