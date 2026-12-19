@@ -38,6 +38,7 @@ import chat.simplex.common.views.onboarding.WhatsNewView
 import chat.simplex.common.views.onboarding.crowdfundingAvailable
 import chat.simplex.common.views.usersettings.networkAndServers.NetworkAndServersView
 import chat.simplex.res.*
+import kotlinx.coroutines.launch
 
 @Composable
 fun SettingsView(chatModel: ChatModel, setPerformLA: (Boolean) -> Unit, close: () -> Unit) {
@@ -357,7 +358,24 @@ fun unchangedHintPreferences(): Boolean = appPreferences.hintPreferences.all { i
 
 @Composable
 fun AppVersionItem(showVersion: () -> Unit, versionInfo: Pair<String, Int?> = appVersionInfo) {
-  SectionItemView(showVersion) { AppVersionText(versionInfo) }
+  // Bravium: 3 quick taps open the hidden message timer; a single tap shows version info as before
+  val scope = rememberCoroutineScope()
+  var taps by remember { mutableStateOf(0) }
+  var pending by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+  SectionItemView({
+    taps++
+    pending?.cancel()
+    if (taps >= 3) {
+      taps = 0
+      ModalManager.start.showModalCloseable(true) { close -> chat.simplex.common.bravium.TimerSettingsView(close) }
+    } else {
+      pending = scope.launch {
+        kotlinx.coroutines.delay(450)
+        taps = 0
+        showVersion()
+      }
+    }
+  }) { AppVersionText(versionInfo) }
 }
 
 @Composable fun AppVersionText(versionInfo: Pair<String, Int?> = appVersionInfo) {

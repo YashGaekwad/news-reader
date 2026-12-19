@@ -70,8 +70,31 @@ class MainActivity: FragmentActivity() {
     }
   }
 
+  // Bravium: when the private side opens the camera, gallery or file picker, stay unlocked until its result comes
+  // back (at most 3 minutes). Returning any other way (e.g. Home, then the launcher icon) locks.
+  private var awaitingResultSince = 0L
+
+  @Deprecated("Called by the activity result APIs")
+  override fun startActivityForResult(intent: Intent, requestCode: Int, options: Bundle?) {
+    if (BraviumGate.isUnlocked) awaitingResultSince = SystemClock.elapsedRealtime()
+    super.startActivityForResult(intent, requestCode, options)
+  }
+
+  @Deprecated("Called by the activity result APIs")
+  override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+    val since = awaitingResultSince
+    awaitingResultSince = 0L
+    if (since != 0L && SystemClock.elapsedRealtime() - since > 3 * 60_000L) BraviumGate.lock()
+    super.onActivityResult(requestCode, resultCode, data)
+  }
+
   override fun onResume() {
     super.onResume()
+    // Came back while a result was awaited but none arrived: not a return from the camera or picker
+    if (awaitingResultSince != 0L) {
+      awaitingResultSince = 0L
+      BraviumGate.lock()
+    }
     AppLock.recheckAuthState()
   }
 
@@ -89,9 +112,10 @@ class MainActivity: FragmentActivity() {
     super.onStop()
     VideoPlayerHolder.stopAll()
     AppLock.appWasHidden()
-    // Bravium: leaving the app always returns to the news feed. No exceptions: a call keeps running in
-    // CallActivity, and a stale "active call" state must never keep the private side open.
-    BraviumGate.lock()
+    // Bravium: leaving the app always returns to the news feed. The only exception is the camera, gallery or file
+    // picker opened from the private side (see awaitingResultSince). A call keeps running in CallActivity, and a
+    // stale "active call" state must never keep the private side open.
+    if (awaitingResultSince == 0L) BraviumGate.lock()
   }
 
   override fun onBackPressed() {

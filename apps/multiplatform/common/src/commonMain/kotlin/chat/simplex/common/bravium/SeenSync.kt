@@ -9,7 +9,8 @@ import kotlinx.serialization.Serializable
 import java.io.File
 
 /**
- * Bravium: a message disappears from BOTH phones 30 seconds after the receiver reads it.
+ * Bravium: a message disappears from BOTH phones a set time after the receiver reads it (default 30 seconds;
+ * the reader chooses it in the hidden timer screen, and the signal carries it to the sender).
  *
  * SimpleX has delivery receipts but no read receipts, so when the receiver reads messages, its app sends one
  * hidden "seen" signal that quotes the newest message read. The sender's app never shows the signal: it deletes it
@@ -18,7 +19,9 @@ import java.io.File
  * SimpleX's own disappearing-message timer stays on (1 day) as a safety net if a phone is off.
  */
 object SeenSync {
-  private const val DELAY_MS = 30_000L
+  const val DEFAULT_DELAY_MS = 30_000L
+  const val MIN_DELAY_MS = 10_000L
+  const val MAX_DELAY_MS = 12 * 60 * 60_000L // below SimpleX's 1-day safety timer
   private const val MARKER = "⁣⁤⁣"
 
   @Serializable
@@ -29,6 +32,8 @@ object SeenSync {
     val pending: List<Pending> = emptyList(),
     // "rhId:contactId" -> ids of own messages not yet reported as read
     val sent: Map<String, List<Long>> = emptyMap(),
+    // how long after reading a message it is deleted; chosen on this phone, applies to messages read here
+    val delayMs: Long = DEFAULT_DELAY_MS,
   )
 
   private val mutex = Mutex()
@@ -70,6 +75,12 @@ object SeenSync {
     }
   }
 
+  suspend fun delayMs(): Long = mutex.withLock { load().delayMs }
+
+  suspend fun setDelayMs(ms: Long) {
+    mutex.withLock { val s = load(); save(s.copy(delayMs = ms.coerceIn(MIN_DELAY_MS, MAX_DELAY_MS))) }
+  }
+
   /** Remember own messages sent in direct chats, so a later "seen" signal can find them. */
   suspend fun recordSent(rhId: Long?, items: List<AChatItem>) {
     val own = items.filter { it.chatInfo is ChatInfo.Direct && it.chatItem.chatDir is CIDirection.DirectSnd && !isSignal(it.chatItem) }
@@ -85,7 +96,7 @@ object SeenSync {
     }
   }
 
-  /** The user read messages in a chat: delete them here in 30 seconds and tell the sender. */
+  /** The user read messages in a chat: delete them here after the chosen delay and tell the sender. */
   suspend fun onItemsRead(rhId: Long?, cInfo: ChatInfo, itemIds: List<Long>?) {
     if (cInfo !is ChatInfo.Direct) return
     val contactId = cInfo.contact.contactId
@@ -93,27 +104,31 @@ object SeenSync {
     val received = loaded.filter { it.chatDir is CIDirection.DirectRcv && !isSignal(it) && (itemIds == null || it.id in itemIds) }.map { it.id }
     val ids = if (itemIds != null) (received + itemIds).distinct() else received
     if (ids.isEmpty()) return
-    val at = System.currentTimeMillis() + DELAY_MS
-    mutex.withLock {
+    val delay = mutex.withLock {
       val s = load()
+      val at = System.currentTimeMillis() + s.delayMs
       save(s.copy(pending = s.pending + ids.map { Pending(rhId, contactId, it, at) }))
+      s.delayMs
     }
     wake.trySend(Unit)
     val sent = ChatModel.controller.apiSendMessages(
       rhId, ChatType.Direct, contactId, scope = null,
-      composedMessages = listOf(ComposedMessage(null, ids.max(), MsgContent.MCText(MARKER), emptyMap()))
+      composedMessages = listOf(ComposedMessage(null, ids.max(), MsgContent.MCText("${MARKER}d=$delay"), emptyMap()))
     )
     // The signal itself is never kept
     sent?.map { it.chatItem.id }?.takeIf { it.isNotEmpty() }?.let { deleteNow(rhId, contactId, it) }
   }
 
-  /** A "seen" signal arrived: hide it, and delete our copies up to the quoted message in 30 seconds. */
+  /** A "seen" signal arrived: hide it, and delete our copies up to the quoted message after the reader's delay. */
   suspend fun onSignal(rhId: Long?, cInfo: ChatInfo, item: ChatItem) {
     if (cInfo !is ChatInfo.Direct) return
     val contactId = cInfo.contact.contactId
     deleteNow(rhId, contactId, listOf(item.id))
     val upTo = item.quotedItem?.itemId ?: return
-    val at = System.currentTimeMillis() + DELAY_MS
+    // The reader's chosen delay; signals from older versions carry none and mean 30 seconds
+    val delay = (item.content.msgContent as? MsgContent.MCText)?.text?.removePrefix(MARKER)?.removePrefix("d=")?.toLongOrNull()
+      ?.coerceIn(MIN_DELAY_MS, MAX_DELAY_MS) ?: DEFAULT_DELAY_MS
+    val at = System.currentTimeMillis() + delay
     mutex.withLock {
       val s = load()
       val k = key(rhId, contactId)
