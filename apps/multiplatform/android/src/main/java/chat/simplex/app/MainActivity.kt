@@ -89,7 +89,10 @@ class MainActivity: FragmentActivity() {
   // too late when the app is reopened quickly. Not called when the app itself opens the camera or a picker.
   override fun onUserLeaveHint() {
     super.onUserLeaveHint()
-    awaitingResultSince = 0L
+    // Android also calls this when the app itself opens the camera or a picker (startActivityForResult runs
+    // first and sets awaitingResultSince): keep the private side open then. Home pressed inside the camera,
+    // then the icon, still locks in onNewIntent.
+    if (awaitingResultSince != 0L) return
     BraviumGate.lock()
   }
 
