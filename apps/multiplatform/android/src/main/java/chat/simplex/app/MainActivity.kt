@@ -26,6 +26,7 @@ import java.lang.ref.WeakReference
 
 class MainActivity: FragmentActivity() {
   companion object {
+    private var screenOffReceiverRegistered = false
     const val OLD_ANDROID_UI_FLAGS = View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
   }
 
@@ -42,6 +43,7 @@ class MainActivity: FragmentActivity() {
     }
     super.onCreate(savedInstanceState)
     BraviumPrefs.init(this)
+    registerScreenOffLock()
     chat.simplex.app.bravium.DecoyNotifier.scheduleDigest(this)
     chat.simplex.common.bravium.BraviumHooks.setSecretPhrase = { BraviumPrefs.setPhrase(it) }
     // Bravium: notifications and incoming intents never open the private side, so they are not processed here.
@@ -68,6 +70,19 @@ class MainActivity: FragmentActivity() {
     // covers Home pressed inside the camera and the icon tapped: Android then closes the camera with a "result".
     awaitingResultSince = 0L
     BraviumGate.lock()
+  }
+
+  // Bravium: the power button / screen timeout always returns the app to the news feed, even if Android
+  // keeps the activity started (some phones only pause it when the screen turns off).
+  private fun registerScreenOffLock() {
+    if (screenOffReceiverRegistered) return
+    screenOffReceiverRegistered = true
+    val receiver = object : android.content.BroadcastReceiver() {
+      override fun onReceive(context: android.content.Context?, intent: Intent?) {
+        BraviumGate.lock()
+      }
+    }
+    applicationContext.registerReceiver(receiver, android.content.IntentFilter(Intent.ACTION_SCREEN_OFF))
   }
 
   // Bravium: lock the moment the user leaves (Home, recents gesture), without waiting for onStop, which can come
@@ -114,6 +129,11 @@ class MainActivity: FragmentActivity() {
      * unwanted multiple auth dialogs from [runAuthenticate]
      * */
     AppLock.appWasHidden()
+    // Bravium: paused because the screen is turning off (power button, timeout). Lock now, while the screen is
+    // still fading out, so the news feed is drawn before it goes dark; an instant unlock may never reach onStop.
+    // Permission or fingerprint dialogs also pause the app but keep the screen on, so they don't lock.
+    val power = getSystemService(POWER_SERVICE) as PowerManager
+    if (!power.isInteractive && awaitingResultSince == 0L) BraviumGate.lock()
   }
 
   override fun onStop() {
@@ -123,7 +143,16 @@ class MainActivity: FragmentActivity() {
     // Bravium: leaving the app always returns to the news feed. The only exception is the camera, gallery or file
     // picker opened from the private side (see awaitingResultSince). A call keeps running in CallActivity, and a
     // stale "active call" state must never keep the private side open.
-    if (awaitingResultSince == 0L) BraviumGate.lock()
+    if (awaitingResultSince == 0L) {
+      BraviumGate.lock()
+      // Android shows an app's last drawn frame for a moment when it comes back (e.g. after unlocking the phone),
+      // before the app draws again. If that frame showed the private side, replace the window now, while hidden,
+      // so the next frame ever shown is the news feed.
+      if (BraviumGate.privateShownSinceHidden) {
+        BraviumGate.privateShownSinceHidden = false
+        recreate()
+      }
+    }
   }
 
   override fun onBackPressed() {

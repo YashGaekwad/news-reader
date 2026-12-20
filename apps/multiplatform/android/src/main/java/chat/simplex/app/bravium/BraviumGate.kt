@@ -47,8 +47,12 @@ object BraviumGate {
   fun unlock() {
     BraviumPrefs.resetFailures()
     pendingPin = null
+    privateShownSinceHidden = true
     stage.value = GateStage.Unlocked
   }
+
+  /** True once the private side was shown, until the window that drew it is replaced (see MainActivity.onStop). */
+  var privateShownSinceHidden = false
 
   fun lock() {
     pendingPin = null
