@@ -64,10 +64,18 @@ class MainActivity: FragmentActivity() {
 
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
-    if (BraviumGate.isUnlocked) {
-      processIntent(intent)
-      processExternalIntent(intent)
-    }
+    // Bravium: any entry from outside (launcher icon, notification, share, link) shows the news feed. This also
+    // covers Home pressed inside the camera and the icon tapped: Android then closes the camera with a "result".
+    awaitingResultSince = 0L
+    BraviumGate.lock()
+  }
+
+  // Bravium: lock the moment the user leaves (Home, recents gesture), without waiting for onStop, which can come
+  // too late when the app is reopened quickly. Not called when the app itself opens the camera or a picker.
+  override fun onUserLeaveHint() {
+    super.onUserLeaveHint()
+    awaitingResultSince = 0L
+    BraviumGate.lock()
   }
 
   // Bravium: when the private side opens the camera, gallery or file picker, stay unlocked until its result comes
